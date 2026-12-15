@@ -33,7 +33,7 @@ export function ToolOptionsBar() {
   const [fillColor, setFillColor] = useState('#ffffff');
   const abortRef = useRef<AbortController | null>(null);
 
-  if (!doc) return null;
+  if (!doc || (activeTool === 'select' && !selectedObject)) return null;
   const selectionActive = hasActiveSelection(doc);
   const sizeUnits = activeTool === 'eraser' ? doc.height : 1000;
   const minSize = activeTool === 'eraser' ? 1 : 3;
@@ -259,14 +259,12 @@ export function ToolOptionsBar() {
         </span>
         <button onClick={() => state.setLeftTab('text')}>Открыть настройки</button>
       </>}
-      {activeTool === 'select' && (selectedObject ? <>
+      {activeTool === 'select' && selectedObject && <>
         <span>{{ text: 'Текст', shape: 'Фигура', bubble: 'Бабл', translationMask: 'Маска перевода', watermark: 'Водяной знак' }[selectedObject.type]}</span>
         <button onClick={state.duplicateSelectedObject}><Copy size={14} /> Дублировать</button>
         <button onClick={() => state.moveSelectedObject('forward')}><Layers size={14} /> Вперёд</button>
         <button className="danger" onClick={state.deleteSelectedObject}><Trash2 size={14} /> Удалить</button>
-      </> : doc?.selectedLayer?.type === 'ai' || doc?.selectedLayer?.type === 'base' ? (
-        <span>Тяните за угол · Shift — свободный размер · Alt — без привязки при перемещении</span>
-      ) : <span>Нажмите на объект, чтобы выбрать его</span>)}
+      </>}
     </div>
   );
 }
