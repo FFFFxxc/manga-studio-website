@@ -52,6 +52,7 @@ export function drawBrushStroke(
     color?: string;
     compositeOperation?: GlobalCompositeOperation;
     skipFirstStamp?: boolean;
+    scratch?: HTMLCanvasElement;
   } = {},
 ) {
   if (stroke.points.length < 2) return null;
@@ -87,10 +88,13 @@ export function drawBrushStroke(
   const strokeHeight = Math.max(0, Math.ceil(maxY - minY));
   if (strokeWidth === 0 || strokeHeight === 0) return null;
 
-  const strokeCanvas = document.createElement('canvas');
-  strokeCanvas.width = strokeWidth;
-  strokeCanvas.height = strokeHeight;
+  const strokeCanvas = options.scratch ?? document.createElement('canvas');
+  if (!options.scratch || strokeCanvas.width < strokeWidth || strokeCanvas.height < strokeHeight) {
+    strokeCanvas.width = strokeWidth;
+    strokeCanvas.height = strokeHeight;
+  }
   const strokeCtx = strokeCanvas.getContext('2d')!;
+  if (options.scratch) strokeCtx.clearRect(0, 0, strokeWidth, strokeHeight);
   const stampAt = (x: number, y: number) => strokeCtx.drawImage(stamp, x - minX - radiusX, y - minY - radiusY);
   if (!options.skipFirstStamp) stampAt(points[0].x, points[0].y);
   for (let index = 1; index < points.length; index++) {
@@ -107,7 +111,11 @@ export function drawBrushStroke(
   ctx.save();
   ctx.globalAlpha *= stroke.opacity;
   ctx.globalCompositeOperation = options.compositeOperation ?? (stroke.mode === 'erase' ? 'destination-out' : 'source-over');
-  ctx.drawImage(strokeCanvas, minX, minY);
+  if (options.scratch) {
+    ctx.drawImage(strokeCanvas, 0, 0, strokeWidth, strokeHeight, minX, minY, strokeWidth, strokeHeight);
+  } else {
+    ctx.drawImage(strokeCanvas, minX, minY);
+  }
   ctx.restore();
   return { x: minX, y: minY, width: strokeWidth, height: strokeHeight };
 }
