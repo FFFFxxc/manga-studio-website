@@ -1,7 +1,7 @@
 import type { AiRasterLayer, CropRect, ImageDocument, LayerTransform, StrokeData } from '@/types';
 import { useStore } from '@/store/useStore';
 import { drawBrushStroke } from '@/utils/brushRaster';
-import { buildBaseCanvas, buildRasterLayerCanvas, drawPlacedLayer } from '@/utils/cleanupRaster';
+import { adjustmentsFilter, buildBaseCanvas, buildRasterLayerCanvas, drawPlacedLayer } from '@/utils/cleanupRaster';
 import { localBoundsForDocumentRect, mapRasterPointToDocumentPoint } from '@/utils/cloneStamp';
 import type { PixelRect, RasterEffectPreview, RasterEffectSession, RasterEffectTarget } from '@/utils/rasterEffectSession';
 import { canvasToPersistentDataUrl, registerRuntimeRasterSource } from '@/utils/runtimeRasterSources';
@@ -185,6 +185,13 @@ function resolveTarget(document: ImageDocument, target: RasterEffectTarget) {
   return layer;
 }
 
+// Keep only the latest unfiltered bitmap. Mask arrays are immutable revisions.
+let recent: { source: string; masks: object; canvas: HTMLCanvasElement } | undefined;
+
+export function erasedBitmap(source: string, masks?: object) {
+  return recent && recent.source === source && recent.masks === masks ? recent.canvas : undefined;
+}
+
 /** Creates one live non-destructive erase mask and one undo entry. */
 export async function createEraserSession(options: EraserSessionOptions): Promise<RasterEffectSession> {
   const state = useStore.getState();
@@ -193,18 +200,23 @@ export async function createEraserSession(options: EraserSessionOptions): Promis
   const target: RasterEffectTarget = options.layer.type === 'base'
     ? { type: 'base', id: document.baseLayer.id }
     : { type: 'ai', id: options.layer.id };
-  const placement = resolveTarget(document, target) as RasterPlacement;
+  const layer = resolveTarget(document, target);
+  const placement = layer as RasterPlacement;
   const revision = targetRevision(document, target);
-  const builtOriginal = target.type === 'base'
-    ? await buildBaseCanvas(document)
-    : await buildRasterLayerCanvas(placement as AiRasterLayer, document.width, document.height);
-  const original = makeCanvas(document.width, document.height, true);
-  context2d(original, true).drawImage(builtOriginal, 0, 0);
-  const working = makeCanvas(document.width, document.height, true);
-  context2d(working, true).drawImage(original, 0, 0);
-  const documentMask = makeCanvas(document.width, document.height, true);
-  const documentMaskContext = context2d(documentMask, true);
-  const localMask = makeCanvas(document.width, document.height, true);
+  const source = target.type === 'base' ? document.cleanup.committed ?? document.originalSrc : (layer as AiRasterLayer).src;
+  const cached = erasedBitmap(source, layer.eraseElements);
+  const neutral = { brightness: 1, contrast: 1, saturation: 1 };
+  const original = cached && cached.width === document.width && cached.height === document.height
+    ? cached
+    : target.type === 'base'
+      ? await buildBaseCanvas({ ...document, baseLayer: { ...document.baseLayer, adjustments: neutral } })
+      : await buildRasterLayerCanvas({ ...layer as AiRasterLayer, adjustments: neutral }, document.width, document.height);
+  const perspective = Boolean(placement.perspective && isValidPerspectiveQuad(placement.perspective));
+  const working = makeCanvas(document.width, document.height, perspective);
+  context2d(working).drawImage(original, 0, 0);
+  const documentMask = makeCanvas(document.width, document.height, perspective);
+  const documentMaskContext = context2d(documentMask);
+  const localMask = makeCanvas(document.width, document.height, perspective);
 
   const latestDocument = useStore.getState().documents[useStore.getState().activeDocIndex];
   if (!latestDocument || latestDocument.id !== document.id) throw new Error('Активная страница изменилась.');
@@ -214,6 +226,7 @@ export async function createEraserSession(options: EraserSessionOptions): Promis
   const previewScale = Number.isFinite(options.previewScale) && options.previewScale > 0 ? options.previewScale : 1;
   const preview = makeCanvas(document.width * previewScale, document.height * previewScale);
   const previewContext = context2d(preview);
+  let initialized = false;
   let lastPoint: [number, number] | null = null;
   let dirtyBounds: PixelRect | null = null;
   let pendingPreviewBounds: PixelRect | null = null;
@@ -243,7 +256,7 @@ export async function createEraserSession(options: EraserSessionOptions): Promis
       const rasterOptions = {
         original, working, localMask, documentMask, placement, documentBounds, opacity: options.settings.opacity,
       };
-      if (placement.perspective && isValidPerspectiveQuad(placement.perspective)) {
+      if (perspective) {
         renderEraserMaskToRaster(rasterOptions);
       } else {
         renderAffineEraserMaskToRaster(rasterOptions);
@@ -257,8 +270,21 @@ export async function createEraserSession(options: EraserSessionOptions): Promis
       if (cancelled || committing || committedId || !pendingPreviewBounds) return null;
       const bounds = pendingPreviewBounds;
       pendingPreviewBounds = null;
+      previewContext.save();
+      if (initialized && !perspective) {
+        // Pad for image interpolation at fractional preview scales.
+        const sx = preview.width / document.width;
+        const sy = preview.height / document.height;
+        previewContext.beginPath();
+        previewContext.rect(Math.floor(bounds.x * sx) - 2, Math.floor(bounds.y * sy) - 2,
+          Math.ceil(bounds.width * sx) + 5, Math.ceil(bounds.height * sy) + 5);
+        previewContext.clip();
+      }
+      previewContext.filter = adjustmentsFilter(layer.adjustments);
       previewContext.clearRect(0, 0, preview.width, preview.height);
       drawPlacedLayer(previewContext, working, placement, preview.width, preview.height);
+      previewContext.restore();
+      initialized = true;
       return {
         canvas: preview,
         bounds: {
@@ -281,11 +307,20 @@ export async function createEraserSession(options: EraserSessionOptions): Promis
       resolveTarget(latestDocument, target);
       if (targetRevision(latestDocument, target) !== revision) throw new Error('Содержимое или геометрия слоя изменились.');
       const src = await canvasToPersistentDataUrl(localMask);
+      const current = useStore.getState();
+      const active = current.documents[current.activeDocIndex];
+      if (cancelled || active?.id !== document.id || targetRevision(active, target) !== revision) {
+        throw new Error('Слой изменился во время сохранения.');
+      }
+      resolveTarget(active, target);
       registerRuntimeRasterSource(src, localMask);
       useStore.getState().addEraseElement(
         target.type === 'base' ? { type: 'base' } : { type: 'ai', id: target.id },
         { type: 'bitmap', src, mode: 'add' },
       );
+      const updated = useStore.getState().documents[current.activeDocIndex];
+      const masks = resolveTarget(updated, target).eraseElements;
+      if (masks) recent = { source, masks, canvas: working };
       committedId = target.id;
       return target.id;
     },

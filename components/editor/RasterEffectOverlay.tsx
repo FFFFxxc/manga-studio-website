@@ -28,6 +28,12 @@ export const RasterEffectOverlay = forwardRef<RasterEffectOverlayHandle, RasterE
     const show = (next: RasterEffectPreview) => {
       const node = imageRef.current;
       if (!node) return;
+      // Live erasing updates the same canvas inside requestAnimationFrame.
+      // Paint now instead of queuing another frame and rebuilding the hit map.
+      if (node.image() === next.canvas && node.opacity() === next.opacity && node.visible()) {
+        node.getLayer()?.drawScene();
+        return;
+      }
       node.image(next.canvas);
       node.opacity(next.opacity);
       node.visible(true);
