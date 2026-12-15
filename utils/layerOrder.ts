@@ -88,3 +88,9 @@ export function resolveVisualLayerOrder(doc: ImageDocument): VisualLayerReferenc
     ...order.slice(index),
   ];
 }
+
+/** Rows are displayed top first, while the store splices bottom first. */
+export function layerDropIndex(from: number, row: number, above: boolean) {
+  const boundary = row + (above ? 1 : 0);
+  return boundary - (from < boundary ? 1 : 0);
+}

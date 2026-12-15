@@ -9,7 +9,7 @@ import type { ImageDocument, LayerVisibility, BaseLayerAdjustments, ShapeKind } 
 import { LayerContextMenu } from './LayerContextMenu';
 import { ShapeContextMenu, type ShapeContextMenuState } from './ShapeContextMenu';
 import { WatermarkContextMenu, type WatermarkContextMenuState } from './WatermarkContextMenu';
-import { resolveLayerOrder } from '@/utils/layerOrder';
+import { layerDropIndex, resolveLayerOrder } from '@/utils/layerOrder';
 import { createDrawingLayer } from '@/utils/layerActions';
 import { loadImagesFromFiles } from '@/utils/imageUtils';
 import { useEditorUiStore } from '@/store/useEditorUiStore';
@@ -306,9 +306,84 @@ const [aiMenu, setAiMenu] = useState<{ x: number; y: number; id: string } | null
 const [shapeMenu, setShapeMenu] = useState<ShapeContextMenuState | null>(null);
 const [watermarkMenu, setWatermarkMenu] = useState<WatermarkContextMenuState | null>(null);
 const [dragIndex, setDragIndex] = useState<number | null>(null);
-const [dropIndex, setDropIndex] = useState<number | null>(null);
+const [drop, setDrop] = useState<{ row: number; above: boolean } | null>(null);
 // Ref mirrors dragIndex so drop handlers read the current value even before re-render.
 const dragIndexRef = useRef<number | null>(null);
+
+  const resetDrag = () => {
+    dragIndexRef.current = null;
+    setDragIndex(null);
+    setDrop(null);
+  };
+
+  function layerDrag(row: number, object: boolean) {
+    const isAbove = (event: React.DragEvent<HTMLDivElement>) => {
+      const bounds = event.currentTarget.getBoundingClientRect();
+      return event.clientY < bounds.top + bounds.height / 2;
+    };
+    const showLine = drop?.row === row && dragIndex !== null &&
+      layerDropIndex(dragIndex, row, drop.above) !== dragIndex;
+    const rowProps: React.HTMLAttributes<HTMLDivElement> = {
+      onDragOver(event) {
+        if (dragIndexRef.current === null) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        const above = isAbove(event);
+        if (drop?.row !== row || above !== drop.above) setDrop({ row, above });
+      },
+      onDragLeave(event) {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+          setDrop(current => current?.row === row ? null : current);
+        }
+      },
+      onDrop(event) {
+        const from = dragIndexRef.current;
+        if (from === null) return;
+        event.preventDefault();
+        const to = layerDropIndex(from, row, isAbove(event));
+        if (from !== to) reorderLayer(from, to);
+        resetDrag();
+      },
+      onDragEnd: resetDrag,
+      style: {
+        display: 'flex', alignItems: object ? 'center' : 'flex-start', gap: 2,
+        opacity: dragIndex === row ? 0.45 : 1,
+        boxShadow: showLine ? `inset 0 ${drop.above ? 2 : -2}px #00d9ff` : undefined,
+        borderRadius: 6,
+      },
+    };
+    const dragHandle = (
+      <button
+        type="button"
+        className="layer-drag-handle"
+        draggable
+        onDragStart={event => {
+          dragIndexRef.current = row;
+          setDragIndex(row);
+          event.dataTransfer.effectAllowed = 'move';
+          event.dataTransfer.setData('text/plain', String(row));
+          const parent = event.currentTarget.parentElement;
+          if (parent) event.dataTransfer.setDragImage(parent, 12, 16);
+        }}
+        onKeyDown={event => {
+          if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+          event.preventDefault();
+          event.stopPropagation();
+          reorderLayer(row, row + (event.key === 'ArrowUp' ? 1 : -1));
+        }}
+        aria-label={object ? 'Перетащить объект' : 'Перетащить слой'}
+        title="Перетащите или используйте стрелки ↑ и ↓ для изменения порядка"
+        style={{
+          display: 'flex', alignItems: 'center', justifyContent: 'center',
+          flexShrink: 0, width: 24, minHeight: 34, alignSelf: 'stretch',
+          background: 'none', border: 'none', cursor: 'grab', color: 'var(--text-secondary)',
+        }}
+      >
+        <GripVertical size={16} />
+      </button>
+    );
+    return { rowProps, dragHandle };
+  }
 
 const LAYERS: { key: keyof LayerVisibility; label: string; icon: string }[] = [
 { key: 'cleanup', label: 'Очистка', icon: '✦' },
@@ -399,48 +474,7 @@ const LAYERS: { key: keyof LayerVisibility; label: string; icon: string }[] = [
         .filter(({ ref }) => ref.type === 'base' || ref.type === 'ai')
         .reverse()
         .map(({ ref, orderIndex }) => {
-          const isDropTarget = dropIndex === orderIndex && dragIndex !== null && dragIndex !== orderIndex;
-          const handleDragStart = (e: React.DragEvent) => {
-            dragIndexRef.current = orderIndex; setDragIndex(orderIndex); e.dataTransfer.effectAllowed = 'move';
-          };
-          const rowProps = {
-            onDragOver: (e: React.DragEvent) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; setDropIndex(orderIndex); },
-            onDragLeave: () => setDropIndex(current => (current === orderIndex ? null : current)),
-            onDrop: (e: React.DragEvent) => {
-              e.preventDefault();
-              const from = dragIndexRef.current;
-              if (from !== null && from !== orderIndex) reorderLayer(from, orderIndex);
-              dragIndexRef.current = null; setDragIndex(null); setDropIndex(null);
-            },
-            onDragEnd: () => { dragIndexRef.current = null; setDragIndex(null); setDropIndex(null); },
-            style: {
-              display: 'flex', alignItems: 'flex-start', gap: 2,
-              opacity: dragIndex === orderIndex ? 0.45 : 1,
-              outline: isDropTarget ? '2px solid var(--accent)' : 'none',
-              outlineOffset: -1,
-              borderRadius: 6,
-            } as React.CSSProperties,
-          };
-          const dragHandle = (
-            <button
-              className="layer-drag-handle"
-              draggable
-              onDragStart={handleDragStart}
-              aria-label="Перетащить слой"
-              title="Перетащить для изменения порядка слоёв"
-              style={{
-                display: 'flex', alignItems: 'center', justifyContent: 'center',
-                flexShrink: 0, width: 18, paddingTop: 10,
-                background: 'none', border: 'none',
-                cursor: 'grab', color: 'var(--text-muted)',
-                opacity: 0.5,
-              }}
-              onMouseEnter={e => { e.currentTarget.style.opacity = '1'; }}
-              onMouseLeave={e => { e.currentTarget.style.opacity = '0.5'; }}
-            >
-              <GripVertical size={12} />
-            </button>
-          );
+          const { rowProps, dragHandle } = layerDrag(orderIndex, false);
           if (ref.type === 'base') {
             return (
               <div key="base-row" {...rowProps}>
@@ -513,47 +547,7 @@ const LAYERS: { key: keyof LayerVisibility; label: string; icon: string }[] = [
             .filter(({ ref }) => ref.type === 'watermark' || ref.type === 'text' || ref.type === 'translationMask' || ref.type === 'shape' || ref.type === 'bubble')
             .reverse()
             .map(({ ref, orderIndex }) => {
-              const isDropTarget = dropIndex === orderIndex && dragIndex !== null && dragIndex !== orderIndex;
-              const objHandleDragStart = (e: React.DragEvent) => {
-                dragIndexRef.current = orderIndex; setDragIndex(orderIndex); e.dataTransfer.effectAllowed = 'move';
-              };
-              const objRowProps = {
-                onDragOver: (e: React.DragEvent) => { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; setDropIndex(orderIndex); },
-                onDragLeave: () => setDropIndex(current => (current === orderIndex ? null : current)),
-                onDrop: (e: React.DragEvent) => {
-                  e.preventDefault();
-                  const from = dragIndexRef.current;
-                  if (from !== null && from !== orderIndex) reorderLayer(from, orderIndex);
-                  dragIndexRef.current = null; setDragIndex(null); setDropIndex(null);
-                },
-                onDragEnd: () => { dragIndexRef.current = null; setDragIndex(null); setDropIndex(null); },
-                style: {
-                  display: 'flex', alignItems: 'center', gap: 2,
-                  opacity: dragIndex === orderIndex ? 0.45 : 1,
-                  outline: isDropTarget ? '2px solid var(--accent)' : 'none',
-                  outlineOffset: -1,
-                  borderRadius: 6,
-                } as React.CSSProperties,
-              };
-              const objDragHandle = (
-                <button
-                  className="layer-drag-handle"
-                  draggable
-                  onDragStart={objHandleDragStart}
-                  aria-label="Перетащить объект"
-                  title="Перетащить для изменения порядка"
-                  style={{
-                    display: 'flex', alignItems: 'center', justifyContent: 'center',
-                    flexShrink: 0, width: 18,
-                    background: 'none', border: 'none',
-                    cursor: 'grab', color: 'var(--text-muted)', opacity: 0.5,
-                  }}
-                  onMouseEnter={e => { e.currentTarget.style.opacity = '1'; }}
-                  onMouseLeave={e => { e.currentTarget.style.opacity = '0.5'; }}
-                >
-                  <GripVertical size={12} />
-                </button>
-              );
+              const { rowProps: objRowProps, dragHandle: objDragHandle } = layerDrag(orderIndex, true);
               if (ref.type === 'watermark') {
                 const wm = activeDoc.watermarks.find(item => item.id === ref.id);
                 if (!wm) return null;
