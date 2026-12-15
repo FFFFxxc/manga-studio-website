@@ -7,6 +7,7 @@ import { useStore } from '@/store/useStore';
 import { useShallow } from 'zustand/react/shallow';
 import { loadImagesFromFiles, uid } from '@/utils/imageUtils';
 import type { AiRasterLayer, BaseLayerAdjustments, BlurSettings, ImageDocument, MaskElement, StrokeData, WatermarkObject, TextObject, ShapeObject, CropRect, BubbleObject, PerspectiveQuad, TranslationMaskObject } from '@/types';
+import { rasterGuides } from '@/utils/rasterGuides';
 import { resolveVisualLayerOrder } from '@/utils/layerOrder';
 import { buildBaseCanvas, buildRasterLayerCanvas, createFloodMask, bakeStrokeIntoLayerSrc } from '@/utils/cleanupRaster';
 import { DropZone } from './DropZone';
@@ -255,14 +256,34 @@ export function PlacedRasterImage({ nodeName, image, sourceIdentity, sourceRevis
   const imageRef = useRef<Konva.Image>(null);
   const [perspectiveCanvas, setPerspectiveCanvas] = useState<HTMLCanvasElement | null>(null);
   const renderedSourceRef = useRef<{ key: string; image: CanvasImageSource } | null>(null);
-  const draggable = interactive && isSelected && !locked;
+  const draggable = interactive && !locked && (isSelected || layerRef.type === 'ai');
+  const showTransformer = draggable && isSelected;
 
   useEffect(() => {
-    if (draggable && trRef.current && groupRef.current) {
+    if (showTransformer && trRef.current && groupRef.current) {
       trRef.current.nodes([groupRef.current]);
       trRef.current.getLayer()?.batchDraw();
     }
-  }, [draggable]);
+  }, [showTransformer]);
+
+  const updateGuides = (snap: boolean) => {
+    const node = groupRef.current;
+    const parent = node?.getParent();
+    if (!node || !parent) return;
+    const vertical = parent.findOne<Konva.Line>('.guide-x');
+    const horizontal = parent.findOne<Konva.Line>('.guide-y');
+    vertical?.hide();
+    horizontal?.hide();
+    if (!snap) return;
+    const targets = parent.find('.raster-placement')
+      .filter(other => other !== node && other.isVisible() && other.getAbsoluteOpacity() > 0)
+      .map(other => other.getClientRect({ relativeTo: parent }));
+    targets.unshift({ x: 0, y: 0, width, height });
+    const { x, y } = rasterGuides(node.getClientRect({ relativeTo: parent }), targets, parent.getAbsoluteScale().x);
+    node.move({ x: x?.delta ?? 0, y: y?.delta ?? 0 });
+    if (x) vertical?.points([x.guide, 0, x.guide, height]).show();
+    if (y) horizontal?.points([0, y.guide, width, y.guide]).show();
+  };
 
   const crop = placement.crop ?? null;
   const perspective = placement.perspective && isValidPerspectiveQuad(placement.perspective) ? placement.perspective : null;
@@ -363,6 +384,7 @@ export function PlacedRasterImage({ nodeName, image, sourceIdentity, sourceRevis
     <>
       <Group
         ref={groupRef}
+        name="raster-placement"
         x={(placement.x ?? 0) * width}
         y={(placement.y ?? 0) * height}
         scaleX={placement.scaleX ?? 1}
@@ -373,8 +395,15 @@ export function PlacedRasterImage({ nodeName, image, sourceIdentity, sourceRevis
         onClick={onSelect}
         onTap={onSelect}
         onContextMenu={onContextMenu}
-        onDragStart={onBeforeChange}
-        onDragEnd={e => onChange({ x: e.target.x() / width, y: e.target.y() / height })}
+        onDragStart={() => {
+          if (!isSelected) onSelect();
+          onBeforeChange();
+        }}
+        onDragMove={e => updateGuides(!e.evt.altKey)}
+        onDragEnd={e => {
+          updateGuides(false);
+          onChange({ x: e.target.x() / width, y: e.target.y() / height });
+        }}
         onTransformStart={onBeforeChange}
         onTransformEnd={() => {
           const node = groupRef.current;
@@ -405,10 +434,14 @@ export function PlacedRasterImage({ nodeName, image, sourceIdentity, sourceRevis
           <KonvaImage ref={imageRef} name={nodeName} image={image} width={width} height={height} opacity={opacity} {...filterProps} />
         )}
       </Group>
-      {draggable && (
+      {showTransformer && (
         <Transformer
           ref={trRef}
           rotateEnabled
+          keepRatio
+          shiftBehavior="inverted"
+          enabledAnchors={['top-left', 'top-right', 'bottom-left', 'bottom-right']}
+          flipEnabled={false}
           boundBoxFunc={(oldBox, newBox) => (newBox.width < 5 || newBox.height < 5 ? oldBox : newBox)}
         />
       )}
@@ -523,7 +556,7 @@ function BaseLayerNode({ doc, width, height, interactive, isSelected, onSelect, 
   );
 }
 
-function MaskOverlayNode({ elements, strokes, width, height, opacity }: { elements?: MaskElement[]; strokes: StrokeData[]; width: number; height: number; opacity: number }) {
+function MaskOverlayNode({ imageRef, elements, strokes, width, height, opacity }: { imageRef?: React.Ref<Konva.Image>; elements?: MaskElement[]; strokes: StrokeData[]; width: number; height: number; opacity: number }) {
   const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
   useEffect(() => {
     let cancelled = false;
@@ -554,7 +587,7 @@ function MaskOverlayNode({ elements, strokes, width, height, opacity }: { elemen
     })();
     return () => { cancelled = true; };
   }, [elements, strokes, width, height]);
-  return canvas ? <KonvaImage image={canvas} width={width} height={height} opacity={opacity} listening={false} /> : null;
+  return canvas ? <KonvaImage ref={imageRef} image={canvas} width={width} height={height} opacity={opacity} listening={false} /> : null;
 }
 
 function WatermarkNode({
@@ -1206,7 +1239,7 @@ export function CanvasArea() {
   const {
     documents, activeDocIndex, setActiveDoc,
     activeTool, setActiveTool, cleanupSettings, blurSettings, eyedropperSettings, setForegroundColor, cloneStampSettings, smudgeSettings,
-        addStroke, addMaskStroke, addMaskElement, addEraseElement, updateWatermark, updateText, updateTranslationMask, updateShape, updateBubble,
+        addStroke, addMaskStroke, addMaskElement, updateWatermark, updateText, updateTranslationMask, updateShape, updateBubble,
     selectLayer, updateCleanupSettings,
     selectedObject, setSelectedObject,
     inlineEditingTextId, setInlineEditingTextId,
@@ -1232,7 +1265,6 @@ export function CanvasArea() {
     addStroke: state.addStroke,
     addMaskStroke: state.addMaskStroke,
     addMaskElement: state.addMaskElement,
-    addEraseElement: state.addEraseElement,
     updateWatermark: state.updateWatermark,
     updateText: state.updateText,
     updateTranslationMask: state.updateTranslationMask,
@@ -1269,8 +1301,8 @@ export function CanvasArea() {
   const currentStroke = useRef<number[]>([]);
   const strokeId = useRef<string>('');
   // Live stroke rendered imperatively (no React re-renders while drawing)
-  const liveLineRef = useRef<Konva.Line>(null);
-  const livePoints = useRef<number[]>([]);
+  const selectedMaskRef = useRef<Konva.Image>(null);
+  const maskPreviewRef = useRef<{ node: Konva.Image; original: HTMLCanvasElement; working: HTMLCanvasElement } | null>(null);
   const pendingBrushPoints = useRef<number[]>([]);
   const brushFrameRef = useRef<number | null>(null);
   const lastBrushPointRef = useRef<{ x: number; y: number } | null>(null);
@@ -1293,7 +1325,6 @@ export function CanvasArea() {
   const cloneSourceAnchorRef = useRef<{ x: number; y: number } | null>(null);
   const cloneAlignedOffsetRef = useRef<{ x: number; y: number } | null>(null);
   const effectOverlayRef = useRef<RasterEffectOverlayHandle>(null);
-  const effectPreviewSlotRef = useRef<RasterEffectPreview | null>(null);
   const finishPointerRef = useRef<(() => void) | null>(null);
   const finishTextPointerRef = useRef<((event?: PointerEvent) => void) | null>(null);
   const cancelTextPointerRef = useRef<(() => void) | null>(null);
@@ -1484,6 +1515,9 @@ export function CanvasArea() {
   }, []);
 
   const clearBrushPreview = () => {
+    const mask = maskPreviewRef.current;
+    if (mask && mask.node.image() === mask.working) mask.node.image(mask.original);
+    maskPreviewRef.current = null;
     const canvas = brushPreviewCanvasRef.current;
     if (canvas?.dataset.hasPreview === 'true') {
       canvas.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height);
@@ -1501,7 +1535,6 @@ export function CanvasArea() {
     isPainting.current = false;
     currentStroke.current = [];
     pendingBrushPoints.current = [];
-    livePoints.current = [];
     lastBrushPointRef.current = null;
     brushGestureSettingsRef.current = null;
     if (activePointerIdRef.current !== null) {
@@ -1510,13 +1543,15 @@ export function CanvasArea() {
     activePointerIdRef.current = null;
     activePointerTargetRef.current = null;
     clearBrushPreview();
-    liveLineRef.current?.setAttrs({ points: [], visible: false });
-    liveLineRef.current?.getLayer()?.batchDraw();
+  };
+
+  const showEffectPreview = (preview: RasterEffectPreview) => {
+    if (effectOverlayRef.current) effectOverlayRef.current.show(preview);
+    else setEffectPreviewSlot(preview);
   };
 
   const clearEffectOverlay = useCallback(() => {
     effectOverlayRef.current?.clear();
-    effectPreviewSlotRef.current = null;
     setEffectPreviewSlot(null);
     setActiveEffectGestureSettings(null);
     setActiveCloneGestureSettings(null);
@@ -1751,10 +1786,13 @@ export function CanvasArea() {
   const panVpStart = useRef({ x: 0, y: 0 });
 
   const renderBrushPreviewSegment = (points: number[], skipFirstStamp: boolean) => {
-    if ((activeTool !== 'brush' && activeTool !== 'maskBrush') || !activeDoc) return;
+    if (!activeDoc) return;
     const gestureSettings = brushGestureSettingsRef.current;
     if (!gestureSettings) return;
-    const canvas = brushPreviewCanvasRef.current;
+    // A mask erasure replaces only the selected overlay. Keep the saved
+    // canvas intact for cancellation and apply opacity once per stroke.
+    const mask = maskPreviewRef.current;
+    const canvas = mask?.working ?? brushPreviewCanvasRef.current;
     const context = canvas?.getContext('2d');
     if (!canvas || !context) return;
     let raster = brushPreviewRasterRef.current;
@@ -1782,15 +1820,20 @@ export function CanvasArea() {
     if (!dirty) return;
     context.clearRect(dirty.x, dirty.y, dirty.width, dirty.height);
     context.save();
+    if (mask) {
+      const { x, y, width, height } = dirty;
+      context.drawImage(mask.original, x, y, width, height, x, y, width, height);
+    }
     context.globalAlpha *= gestureSettings.opacity;
-    context.globalCompositeOperation = 'source-over';
+    context.globalCompositeOperation = mask ? 'destination-out' : 'source-over';
     context.drawImage(
       raster,
       dirty.x, dirty.y, dirty.width, dirty.height,
       dirty.x, dirty.y, dirty.width, dirty.height,
     );
     context.restore();
-    canvas.dataset.hasPreview = 'true';
+    if (mask) mask.node.getLayer()?.batchDraw();
+    else canvas.dataset.hasPreview = 'true';
   };
 
   const flushBrushPreview = () => {
@@ -1802,25 +1845,13 @@ export function CanvasArea() {
       const x = pending[index];
       const y = pending[index + 1];
       currentStroke.current.push(x, y);
-      livePoints.current.push(x * imgW, y * imgH);
     }
     pendingBrushPoints.current = [];
-    if ((activeTool === 'brush' || activeTool === 'maskBrush') && activeDoc) {
-      const segment = previousPreviewPoint
-        ? [previousPreviewPoint.x, previousPreviewPoint.y, ...pending]
-        : [...pending];
-      renderBrushPreviewSegment(segment, Boolean(previousPreviewPoint));
-      lastPreviewPointRef.current = {
-        x: pending[pending.length - 2],
-        y: pending[pending.length - 1],
-      };
-      return;
-    }
-    const line = liveLineRef.current;
-    if (line) {
-      line.points(livePoints.current);
-      line.getLayer()?.batchDraw();
-    }
+    const segment = previousPreviewPoint
+      ? [previousPreviewPoint.x, previousPreviewPoint.y, ...pending]
+      : pending;
+    renderBrushPreviewSegment(segment, Boolean(previousPreviewPoint));
+    lastPreviewPointRef.current = { x: pending[pending.length - 2], y: pending[pending.length - 1] };
   };
 
   const queueBrushPoint = (point: { x: number; y: number }) => {
@@ -1852,13 +1883,7 @@ export function CanvasArea() {
       gesture.previewRunning = true;
       void gesture.session.renderPreview().then(preview => {
         if (!preview || effectGestureRef.current !== gesture || gesture.cancelled || gesture.released) return;
-        if (!effectPreviewSlotRef.current) {
-          effectPreviewSlotRef.current = preview;
-          setEffectPreviewSlot(preview);
-        } else {
-          effectPreviewSlotRef.current = preview;
-          effectOverlayRef.current?.show(preview);
-        }
+        showEffectPreview(preview);
       }).catch(error => {
         if (effectGestureRef.current === gesture && !gesture.cancelled) {
           setClipboardInfo(error instanceof Error ? error.message : 'Не удалось показать эффект');
@@ -1995,13 +2020,7 @@ export function CanvasArea() {
       gesture.previewRunning = true;
       void gesture.session.renderPreview().then(preview => {
         if (!preview || cloneGestureRef.current !== gesture || gesture.cancelled || gesture.released) return;
-        if (!effectPreviewSlotRef.current) {
-          effectPreviewSlotRef.current = preview;
-          setEffectPreviewSlot(preview);
-        } else {
-          effectPreviewSlotRef.current = preview;
-          effectOverlayRef.current?.show(preview);
-        }
+        showEffectPreview(preview);
       }).catch(error => {
         if (cloneGestureRef.current === gesture && !gesture.cancelled) {
           setClipboardInfo(error instanceof Error ? error.message : 'Не удалось показать штамп');
@@ -2038,7 +2057,18 @@ export function CanvasArea() {
     const points = pendingClonePointsRef.current;
     pendingClonePointsRef.current = [];
     if (points.length) gesture.session.append(points);
-    void gesture.session.commit().then(() => {
+    // A quick click or the last segment may precede the next animation frame.
+    // Show it while the full-resolution erase mask is being encoded.
+    const session = gesture.session;
+    const commit = async () => {
+      if (gesture.tool === 'eraser' && points.length) {
+        const preview = await session.renderPreview();
+        if (gesture.cancelled || cloneGestureRef.current !== gesture) return;
+        if (preview) showEffectPreview(preview);
+      }
+      return session.commit();
+    };
+    void commit().then(() => {
       if (!gesture.cancelled) {
         const label = gesture.tool === 'cloneStamp' ? 'Штамп' : gesture.tool === 'smudge' ? 'Палец' : gesture.tool === 'eraser' ? 'Ластик' : 'Резкость';
         setClipboardInfo(`${label} применён · Ctrl+Z — отменить`);
@@ -2493,7 +2523,8 @@ export function CanvasArea() {
       startLocalRetouchGesture(activeTool, e, point);
       return;
     }
-    if (activeTool === 'eraser' && activeDoc && activeDoc.selectedLayer?.type !== 'mask' && e.evt.button === 0) {
+    if (activeTool === 'eraser' && e.evt.button !== 0) return;
+    if (activeTool === 'eraser' && activeDoc && activeDoc.selectedLayer?.type !== 'mask') {
       const position = stageRef.current?.getPointerPosition();
       const point = position && screenToImage(position, { viewport, imageWidth: imgW, imageHeight: imgH });
       if (!point?.inside) return;
@@ -2614,7 +2645,7 @@ export function CanvasArea() {
       const lockedTarget = activeTool === 'maskBrush'
         ? selectedMask?.locked
         : activeTool === 'eraser'
-          ? (selectedMask?.locked || (selectedLayer?.type === 'ai' ? selectedAiLayer?.locked : activeDoc.baseLayer?.locked))
+          ? selectedMask?.locked
           : selectedAiLayer?.operation === 'drawing'
             ? selectedAiLayer.locked
             : activeDoc.cleanup.locked;
@@ -2628,8 +2659,17 @@ export function CanvasArea() {
       if (!pos) return;
       const imagePoint = screenToImage(pos, { viewport, imageWidth: imgW, imageHeight: imgH });
       if (!imagePoint?.inside) return;
-      const imgX = imagePoint.x * imgW;
-      const imgY = imagePoint.y * imgH;
+      if (activeTool === 'eraser') {
+        const node = selectedMaskRef.current;
+        const original = node?.image();
+        if (!node || !(original instanceof HTMLCanvasElement)) return;
+        const working = document.createElement('canvas');
+        working.width = original.width;
+        working.height = original.height;
+        working.getContext('2d')!.drawImage(original, 0, 0);
+        maskPreviewRef.current = { node, original, working };
+        node.image(working);
+      }
       brushGestureSettingsRef.current = {
         brushPreset: activeTool === 'brush' ? cleanupSettings.brushPreset ?? 'round' : 'round',
         size: cleanupSettings.brushSize,
@@ -2651,31 +2691,7 @@ export function CanvasArea() {
       pendingBrushPoints.current = [];
       lastBrushPointRef.current = { x: imagePoint.x, y: imagePoint.y };
       lastPreviewPointRef.current = { x: imagePoint.x, y: imagePoint.y };
-      // Eraser still uses a neutral marker; brush and mask preview their real
-      // raster stamps on the DOM canvas above the document.
-      livePoints.current = [imgX, imgY];
-      const line = liveLineRef.current;
-      if (line) {
-        if (activeTool === 'brush' || activeTool === 'maskBrush') {
-          line.setAttrs({ points: [], visible: false, shadowBlur: 0 });
-          line.getLayer()?.batchDraw();
-          renderBrushPreviewSegment([imagePoint.x, imagePoint.y], false);
-          return;
-        }
-        line.points(livePoints.current);
-        // Eraser preview is a translucent marker — destination-out would visually
-        // punch through the whole composite while drawing.
-        line.stroke('rgba(140,140,150,0.55)');
-        line.opacity(brushGestureSettingsRef.current.opacity);
-        line.globalCompositeOperation('source-over');
-        const previewDiameter = brushGestureSettingsRef.current.size * activeDoc.height * previewScale;
-        line.strokeWidth(previewDiameter);
-        line.shadowColor('transparent');
-        line.shadowBlur(0);
-        line.shadowOpacity(0);
-        line.visible(true);
-        line.getLayer()?.batchDraw();
-      }
+      renderBrushPreviewSegment([imagePoint.x, imagePoint.y], false);
     }
   };
 
@@ -2879,20 +2895,12 @@ export function CanvasArea() {
           mode: gestureSettings.mode,
           purpose: gestureSettings.purpose,
         };
-        const editsMask = gestureSettings.purpose === 'mask' || (gestureSettings.mode === 'erase' && activeDoc.selectedLayer?.type === 'mask');
-        if (editsMask) {
+        if (gestureSettings.mode === 'erase') {
+          if (maskPreviewRef.current && maskPreviewRef.current.node === selectedMaskRef.current) {
+            addMaskStroke(stroke);
+          }
+        } else if (gestureSettings.purpose === 'mask') {
           addMaskStroke(stroke);
-        } else if (gestureSettings.mode === 'erase') {
-          // The eraser is per-layer: it punches pixels out of the selected raster
-          // layer (base by default) instead of drawing a global destination-out
-          // stroke that would visually erase the whole composite.
-          const selected = activeDoc.selectedLayer;
-          const target = selected?.type === 'ai'
-            ? { id: selected.id, type: 'ai' as const }
-            : { type: 'base' as const };
-          // Inside the erase mask the stroke must ADD coverage (paint mode);
-          // applyEraseElements then punches the covered area out of the layer.
-          addEraseElement(target, { type: 'brush', stroke: { ...stroke, mode: 'paint' } });
         } else {
           // If a drawing layer is selected, bake the stroke into its bitmap so
           // the drawing lives on that layer (moves/hides/reorders with it).
@@ -2924,15 +2932,7 @@ export function CanvasArea() {
       pendingBrushPoints.current = [];
       lastBrushPointRef.current = null;
       brushGestureSettingsRef.current = null;
-      // Hide the live preview line (the committed stroke takes over)
-      livePoints.current = [];
       clearBrushPreview();
-      const line = liveLineRef.current;
-      if (line) {
-        line.points([]);
-        line.visible(false);
-        line.getLayer()?.batchDraw();
-      }
     }
   };
 
@@ -3763,7 +3763,12 @@ export function CanvasArea() {
 
             {/* Persistent editor-only mask overlays */}
             {(activeDoc.masks ?? []).filter(mask => mask.visible).map(mask => (
-              <MaskOverlayNode key={mask.id} elements={mask.elements} strokes={mask.strokes} width={imgW} height={imgH} opacity={mask.opacity} />
+              <MaskOverlayNode key={mask.id} imageRef={activeDoc.selectedLayer?.type === 'mask' && activeDoc.selectedLayer.id === mask.id ? selectedMaskRef : undefined} elements={mask.elements} strokes={mask.strokes} width={imgW} height={imgH} opacity={mask.opacity} />
+            ))}
+
+            {activeTool === 'select' && ['x', 'y'].map(axis => (
+              <Line key={axis} name={`guide-${axis}`} visible={false} listening={false}
+                stroke="#00d9ff" strokeWidth={1.5} strokeScaleEnabled={false} />
             ))}
 
             {/* Live lasso contour */}
@@ -3771,20 +3776,6 @@ export function CanvasArea() {
 
             {/* Live rectangular selection */}
             <Rect ref={liveRectRef} stroke="rgb(255, 128, 0)" strokeWidth={2 / viewport.scale} dash={[7, 5]} fill="rgba(255,128,0,0.22)" listening={false} visible={false} />
-
-            {/* Live stroke while drawing (updated imperatively) */}
-            <Line
-              ref={liveLineRef}
-              points={livePoints.current}
-              stroke={activeBrushGestureSettings?.color ?? cleanupSettings.brushColor}
-              strokeWidth={activeDoc ? (activeBrushGestureSettings?.size ?? cleanupSettings.brushSize) * activeDoc.height * previewScale : 10}
-              lineCap="round"
-              lineJoin="round"
-              tension={0.3}
-              perfectDrawEnabled={false}
-              listening={false}
-              visible={false}
-            />
 
             {activeTool === 'cloneStamp' && cloneSourceAnchor && (
               <Group listening={false}>

@@ -264,7 +264,9 @@ export function ToolOptionsBar() {
         <button onClick={state.duplicateSelectedObject}><Copy size={14} /> Дублировать</button>
         <button onClick={() => state.moveSelectedObject('forward')}><Layers size={14} /> Вперёд</button>
         <button className="danger" onClick={state.deleteSelectedObject}><Trash2 size={14} /> Удалить</button>
-      </> : <span>Нажмите на объект, чтобы выбрать его</span>)}
+      </> : doc?.selectedLayer?.type === 'ai' || doc?.selectedLayer?.type === 'base' ? (
+        <span>Тяните за угол · Shift — свободный размер · Alt — без привязки при перемещении</span>
+      ) : <span>Нажмите на объект, чтобы выбрать его</span>)}
     </div>
   );
 }
