@@ -7,7 +7,7 @@ import { useStore } from '@/store/useStore';
 import { useShallow } from 'zustand/react/shallow';
 import { loadImagesFromFiles, uid } from '@/utils/imageUtils';
 import type { AiRasterLayer, BaseLayerAdjustments, BlurSettings, ImageDocument, MaskElement, StrokeData, WatermarkObject, TextObject, ShapeObject, CropRect, BubbleObject, PerspectiveQuad, TranslationMaskObject } from '@/types';
-import { rasterGuides } from '@/utils/rasterGuides';
+import { rasterGuides, constrainDrag, snapRasterCorner } from '@/utils/rasterGuides';
 import { resolveVisualLayerOrder } from '@/utils/layerOrder';
 import { buildBaseCanvas, buildRasterLayerCanvas, createFloodMask, bakeStrokeIntoLayerSrc } from '@/utils/cleanupRaster';
 import { DropZone } from './DropZone';
@@ -252,21 +252,48 @@ export function PlacedRasterImage({ nodeName, image, sourceIdentity, sourceRevis
   const layerKey = `${layerRef.type}:${layerRef.id}`;
   const perspectiveDragActive = useEditorUiStore(state => state.perspectiveDragLayerKey === layerKey);
   const groupRef = useRef<Konva.Group>(null);
-  const trRef = useRef<Konva.Transformer>(null);
+  const drag = useRef<{ x: number; y: number; axis?: 'x' | 'y' }>({ x: 0, y: 0 });
   const imageRef = useRef<Konva.Image>(null);
   const [perspectiveCanvas, setPerspectiveCanvas] = useState<HTMLCanvasElement | null>(null);
   const renderedSourceRef = useRef<{ key: string; image: CanvasImageSource } | null>(null);
   const draggable = interactive && !locked && (isSelected || layerRef.type === 'ai');
   const showTransformer = draggable && isSelected;
 
+  const perspective = placement.perspective && isValidPerspectiveQuad(placement.perspective) ? placement.perspective : null;
   useEffect(() => {
-    if (showTransformer && trRef.current && groupRef.current) {
-      trRef.current.nodes([groupRef.current]);
-      trRef.current.getLayer()?.batchDraw();
-    }
-  }, [showTransformer]);
+    const node = groupRef.current;
+    const layer = node?.getLayer();
+    if (!showTransformer || !node || !layer) return;
+    // Keep handles above the document clip, in the same viewport coordinates.
+    let free = false;
+    let alt = false;
+    const transformer: Konva.Transformer = new Konva.Transformer({
+      rotateEnabled: true,
+      keepRatio: true,
+      shiftBehavior: 'inverted',
+      enabledAnchors: ['top-left', 'top-right', 'bottom-left', 'bottom-right'],
+      flipEnabled: false,
+      anchorDragBoundFunc: (_, position, event) => {
+        free = event.shiftKey;
+        alt = event.altKey;
+        return position;
+      },
+      boundBoxFunc: (oldBox, next) => {
+        if (next.width < 5 || next.height < 5) return oldBox;
+        const corner = transformer.getActiveAnchor();
+        if (alt || !corner || corner === 'rotater' || Math.abs(next.rotation) > 1e-6) return next;
+        const scale = layer.getAbsoluteScale();
+        const page = { ...layer.getAbsolutePosition(), width: width * scale.x, height: height * scale.y };
+        const snapped = snapRasterCorner(next, page, corner, free);
+        return snapped.width < 5 || snapped.height < 5 ? next : snapped;
+      },
+    });
+    layer.add(transformer);
+    transformer.nodes([node]);
+    return () => { transformer.destroy(); };
+  }, [showTransformer, Boolean(perspective), width, height]);
 
-  const updateGuides = (snap: boolean) => {
+  const updateGuides = (snap: boolean, axis?: 'x' | 'y') => {
     const node = groupRef.current;
     const parent = node?.getParent();
     if (!node || !parent) return;
@@ -279,14 +306,15 @@ export function PlacedRasterImage({ nodeName, image, sourceIdentity, sourceRevis
       .filter(other => other !== node && other.isVisible() && other.getAbsoluteOpacity() > 0)
       .map(other => other.getClientRect({ relativeTo: parent }));
     targets.unshift({ x: 0, y: 0, width, height });
-    const { x, y } = rasterGuides(node.getClientRect({ relativeTo: parent }), targets, parent.getAbsoluteScale().x);
+    const matches = rasterGuides(node.getClientRect({ relativeTo: parent }), targets, parent.getAbsoluteScale().x);
+    const x = axis === 'y' ? undefined : matches.x;
+    const y = axis === 'x' ? undefined : matches.y;
     node.move({ x: x?.delta ?? 0, y: y?.delta ?? 0 });
     if (x) vertical?.points([x.guide, 0, x.guide, height]).show();
     if (y) horizontal?.points([0, y.guide, width, y.guide]).show();
   };
 
   const crop = placement.crop ?? null;
-  const perspective = placement.perspective && isValidPerspectiveQuad(placement.perspective) ? placement.perspective : null;
   const naturalW = (image as HTMLImageElement).naturalWidth || (image as HTMLCanvasElement).width || width;
   const naturalH = (image as HTMLImageElement).naturalHeight || (image as HTMLCanvasElement).height || height;
   const previewWidth = Math.max(1, Math.round(width));
@@ -395,11 +423,17 @@ export function PlacedRasterImage({ nodeName, image, sourceIdentity, sourceRevis
         onClick={onSelect}
         onTap={onSelect}
         onContextMenu={onContextMenu}
-        onDragStart={() => {
+        onDragStart={e => {
+          drag.current = e.target.position();
           if (!isSelected) onSelect();
           onBeforeChange();
         }}
-        onDragMove={e => updateGuides(!e.evt.altKey)}
+        onDragMove={e => {
+          const position = constrainDrag(drag.current, e.target.position(), e.evt.shiftKey);
+          drag.current.axis = position.axis;
+          e.target.position({ x: position.x, y: position.y });
+          updateGuides(!e.evt.altKey, position.axis);
+        }}
         onDragEnd={e => {
           updateGuides(false);
           onChange({ x: e.target.x() / width, y: e.target.y() / height });
@@ -434,17 +468,6 @@ export function PlacedRasterImage({ nodeName, image, sourceIdentity, sourceRevis
           <KonvaImage ref={imageRef} name={nodeName} image={image} width={width} height={height} opacity={opacity} {...filterProps} />
         )}
       </Group>
-      {showTransformer && (
-        <Transformer
-          ref={trRef}
-          rotateEnabled
-          keepRatio
-          shiftBehavior="inverted"
-          enabledAnchors={['top-left', 'top-right', 'bottom-left', 'bottom-right']}
-          flipEnabled={false}
-          boundBoxFunc={(oldBox, newBox) => (newBox.width < 5 || newBox.height < 5 ? oldBox : newBox)}
-        />
-      )}
     </>
   );
 }
@@ -3790,6 +3813,9 @@ export function CanvasArea() {
                 <Line points={[cloneSourceAnchor.x * imgW, (cloneSourceAnchor.y * imgH) - 11 / viewport.scale, cloneSourceAnchor.x * imgW, (cloneSourceAnchor.y * imgH) + 11 / viewport.scale]} stroke="#6ee7b7" strokeWidth={1 / viewport.scale} />
               </Group>
             )}
+
+            <Line name="guide-x" visible={false} listening={false} stroke="#38bdf8" strokeWidth={1 / viewport.scale} />
+            <Line name="guide-y" visible={false} listening={false} stroke="#38bdf8" strokeWidth={1 / viewport.scale} />
 
             {/* Crop overlay */}
             {activeTool === 'crop' && cropRect && (
