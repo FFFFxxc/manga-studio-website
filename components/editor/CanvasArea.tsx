@@ -68,7 +68,7 @@ import { getRuntimeRasterSource } from '@/utils/runtimeRasterSources';
 import { buildColorSamplingCanvas, sampleCanvasColor } from '@/utils/colorSampler';
 import { createCloneStampSession } from '@/utils/cloneStamp';
 import { createSharpenBrushSession, createSmudgeSession } from '@/utils/smudgeRaster';
-import { createEraserSession } from '@/utils/eraserRaster';
+import { createEraserSession, erasedBitmap } from '@/utils/eraserRaster';
 
 const MAX_PREVIEW_SIDE = 1800;
 const NEUTRAL_RASTER_ADJUSTMENTS: BaseLayerAdjustments = { brightness: 1, contrast: 1, saturation: 1 };
@@ -488,7 +488,9 @@ function RasterLayerNode({ layer, width, height, interactive, isSelected, onSele
   const plainImage = useRasterSource(needsProcessing ? null : layer.src);
   const [erased, setErased] = useState<HTMLCanvasElement | null>(null);
 
+  const ready = erasedBitmap(layer.src, layer.eraseElements);
   useEffect(() => {
+    if (ready) { setErased(ready); return; }
     if (!needsProcessing) { setErased(null); return; }
     let cancelled = false;
     void buildRasterLayerCanvas({ ...layer, adjustments: NEUTRAL_RASTER_ADJUSTMENTS }, Math.max(1, Math.round(width)), Math.max(1, Math.round(height)))
@@ -496,9 +498,9 @@ function RasterLayerNode({ layer, width, height, interactive, isSelected, onSele
       .catch(() => { if (!cancelled) setErased(null); });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layer.src, layer.eraseElements, needsProcessing, width, height]);
+  }, [ready, layer.src, layer.eraseElements, needsProcessing, width, height]);
 
-  const image = needsProcessing ? erased : plainImage;
+  const image = needsProcessing ? ready ?? erased : plainImage;
   if (!image) return null;
   return (
     <PlacedRasterImage
@@ -540,7 +542,9 @@ function BaseLayerNode({ doc, width, height, interactive, isSelected, onSelect, 
   const needsProcessing = (eraseElements?.length ?? 0) > 0;
   const plainImage = useRasterSource(needsProcessing ? null : (doc.cleanup.committed ?? doc.originalSrc));
 
+  const ready = erasedBitmap(doc.cleanup.committed ?? doc.originalSrc, eraseElements);
   useEffect(() => {
+    if (ready) { setCanvas(ready); return; }
     if (!needsProcessing) { setCanvas(null); return; }
     let cancelled = false;
     void buildBaseCanvas({
@@ -551,9 +555,9 @@ function BaseLayerNode({ doc, width, height, interactive, isSelected, onSelect, 
       .catch(() => { if (!cancelled) setCanvas(null); });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [doc.originalSrc, doc.cleanup.committed, eraseElements, needsProcessing]);
+  }, [ready, doc.originalSrc, doc.cleanup.committed, eraseElements, needsProcessing]);
 
-  const image = needsProcessing ? canvas : plainImage;
+  const image = needsProcessing ? ready ?? canvas : plainImage;
   if (!image) return null;
   const state = doc.baseLayer;
   return (
@@ -1574,7 +1578,7 @@ export function CanvasArea() {
   };
 
   const clearEffectOverlay = useCallback(() => {
-    effectOverlayRef.current?.clear();
+    // Unmount the preview together with its replacement in one React commit.
     setEffectPreviewSlot(null);
     setActiveEffectGestureSettings(null);
     setActiveCloneGestureSettings(null);

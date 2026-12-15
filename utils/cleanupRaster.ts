@@ -158,7 +158,7 @@ export async function applyEraseElements(target: HTMLCanvasElement, elements: Ma
   ctx.restore();
 }
 
-function adjustmentsFilter(adjustments?: { brightness: number; contrast: number; saturation: number }): string {
+export function adjustmentsFilter(adjustments?: { brightness: number; contrast: number; saturation: number }): string {
   if (!adjustments) return 'none';
   const { brightness, contrast, saturation } = adjustments;
   if (brightness === 1 && contrast === 1 && saturation === 1) return 'none';
