@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState, useCallback, useEffect } from 'react';
+import { useRef, useState, useCallback, useEffect, useLayoutEffect } from 'react';
 import { Stage, Layer, Image as KonvaImage, Line, Text, Transformer, Group, Rect, Circle, Ellipse } from 'react-konva';
 import Konva from 'konva';
 import { useStore } from '@/store/useStore';
@@ -192,23 +192,32 @@ function CleanupStrokesNode({ strokes, width, height, lineScale }: {
   height: number;
   lineScale: number;
 }) {
-  const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
+  const node = useRef<Konva.Image>(null);
+  const [canvas] = useState(() => document.createElement('canvas'));
+  const previous = useRef<{ strokes: StrokeData[]; width: number; height: number; lineScale: number } | null>(null);
 
-  useEffect(() => {
-    if (!strokes.length) { setCanvas(null); return; }
-    const next = document.createElement('canvas');
-    next.width = Math.max(1, Math.round(width));
-    next.height = Math.max(1, Math.round(height));
-    const ctx = next.getContext('2d');
-    if (!ctx) return;
-    for (const stroke of strokes) {
-      drawBrushStroke(ctx, { ...stroke, size: stroke.size * lineScale / height }, width, height);
+  useLayoutEffect(() => {
+    const old = previous.current;
+    const append = old && old.width === width && old.height === height && old.lineScale === lineScale
+      && old.strokes.every((stroke, index) => strokes[index] === stroke);
+    if (append && old.strokes.length === strokes.length) return;
+    if (!append) {
+      canvas.width = Math.max(1, Math.round(width));
+      canvas.height = Math.max(1, Math.round(height));
     }
-    setCanvas(next);
-  }, [strokes, width, height, lineScale]);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    for (let i = append ? old.strokes.length : 0; i < strokes.length; i++) {
+      const stroke = strokes[i];
+      if (stroke.purpose !== 'mask') {
+        drawBrushStroke(ctx, { ...stroke, size: stroke.size * lineScale / height }, width, height);
+      }
+    }
+    previous.current = { strokes, width, height, lineScale };
+    node.current?.getLayer()?.drawScene();
+  }, [canvas, strokes, width, height, lineScale]);
 
-  if (!canvas) return null;
-  return <KonvaImage image={canvas} listening={false} />;
+  return <KonvaImage ref={node} image={canvas} listening={false} />;
 }
 
 /** Shared placement/transform values for a raster layer node. */
@@ -472,6 +481,8 @@ export function PlacedRasterImage({ nodeName, image, sourceIdentity, sourceRevis
   );
 }
 
+const processedSources = new WeakMap<CanvasImageSource, string>();
+
 function RasterLayerNode({ layer, width, height, interactive, isSelected, onSelect, onContextMenu }: {
   layer: AiRasterLayer;
   width: number;
@@ -494,7 +505,11 @@ function RasterLayerNode({ layer, width, height, interactive, isSelected, onSele
     if (!needsProcessing) { setErased(null); return; }
     let cancelled = false;
     void buildRasterLayerCanvas({ ...layer, adjustments: NEUTRAL_RASTER_ADJUSTMENTS }, Math.max(1, Math.round(width)), Math.max(1, Math.round(height)))
-      .then(canvas => { if (!cancelled) setErased(canvas); })
+      .then(canvas => {
+        if (cancelled) return;
+        processedSources.set(canvas, layer.src);
+        setErased(canvas);
+      })
       .catch(() => { if (!cancelled) setErased(null); });
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1375,7 +1390,10 @@ export function CanvasArea() {
   const isNewTextRef = useRef(false);
   // Brush cursor updated imperatively via DOM
   const cursorRef = useRef<HTMLDivElement>(null);
+  const pendingPaintRef = useRef<HTMLDivElement>(null);
+  const paintQueue = useRef(Promise.resolve());
   const brushPreviewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const brushScratch = useRef<HTMLCanvasElement | null>(null);
   const brushPreviewRasterRef = useRef<HTMLCanvasElement | null>(null);
   const lastPreviewPointRef = useRef<{ x: number; y: number } | null>(null);
   const [containerSize, setContainerSize] = useState({ w: 800, h: 600 });
@@ -1842,6 +1860,7 @@ export function CanvasArea() {
     }, imgW, imgH, {
       color: gestureSettings.purpose === 'mask' ? 'rgb(255, 128, 0)' : gestureSettings.color,
       compositeOperation: 'source-over',
+      scratch: brushScratch.current ??= document.createElement('canvas'),
       skipFirstStamp,
     });
     if (!dirty) return;
@@ -2938,21 +2957,53 @@ export function CanvasArea() {
           if (drawingLayer) {
             const docId = activeDoc.id;
             const layerId = drawingLayer.id;
-            void bakeStrokeIntoLayerSrc(drawingLayer, activeDoc.width, activeDoc.height, stroke)
-              .then(src => {
+            // Keep each finished stroke visible while its PNG is encoded.
+            const pending = brushPreviewRasterRef.current;
+            if (pending && pendingPaintRef.current) {
+              pending.style.cssText = `position:absolute;inset:0;width:100%;height:100%;opacity:${stroke.opacity}`;
+              pendingPaintRef.current.appendChild(pending);
+            }
+            // Read the latest bitmap only after the previous stroke has committed.
+            paintQueue.current = paintQueue.current.then(async () => {
+              const getTarget = () => {
                 const state = useStore.getState();
-                const latestDocument = state.documents[state.activeDocIndex];
-                const latestLayer = latestDocument?.aiLayers.find(layer => layer.id === layerId);
-                if (latestDocument?.id === docId && latestLayer && !latestLayer.locked) {
-                  state.updateAiLayer(layerId, { src });
-                }
-              })
-              .catch(() => { /* keep previous bitmap on failure */ });
+                const doc = state.documents[state.activeDocIndex];
+                return doc?.id === docId ? doc.aiLayers.find(item => item.id === layerId) : undefined;
+              };
+              const layer = getTarget();
+              if (!layer || layer.locked) return;
+              const src = await bakeStrokeIntoLayerSrc(layer, activeDoc.width, activeDoc.height, stroke);
+              const latest = getTarget();
+              if (!latest || latest.locked || latest.src !== layer.src) return;
+              useStore.getState().updateAiLayer(layerId, { src });
+              scheduleThumbnailUpdate(docId);
+              // Wait for Konva to display the new bitmap before retiring the preview.
+              const scene = stageRef.current?.getLayers?.()[0];
+              if (scene && pending?.isConnected && latest.visible) {
+                await new Promise<void>(resolve => {
+                  const done = () => {
+                    scene.off('draw', check);
+                    window.clearTimeout(timeout);
+                    resolve();
+                  };
+                  const check = () => {
+                    const image = scene.findOne<Konva.Image>((node: Konva.Node) => node.hasName('ai-raster-layer') && node.hasName(layerId));
+                    const bitmap = image?.image();
+                    if (!bitmap || bitmap === getRuntimeRasterSource(src) || processedSources.get(bitmap) === src || getTarget()?.src !== src) done();
+                  };
+                  const timeout = window.setTimeout(done, 500);
+                  scene.on('draw', check);
+                });
+              }
+            }).catch(() => {
+              setClipboardInfo('Не удалось сохранить штрих');
+            }).finally(() => pending?.remove());
           } else {
             addStroke(stroke);
+            scheduleThumbnailUpdate(activeDoc.id);
           }
         }
-        scheduleThumbnailUpdate(activeDoc.id);
+        if (gestureSettings.purpose === 'mask' || gestureSettings.mode === 'erase') scheduleThumbnailUpdate(activeDoc.id);
       }
       isPainting.current = false;
       currentStroke.current = [];
@@ -3604,7 +3655,7 @@ export function CanvasArea() {
                 return (
                   <CleanupStrokesNode
                     key={ref.id}
-                    strokes={activeDoc.cleanup.strokes.filter(stroke => stroke.purpose !== 'mask')}
+                    strokes={activeDoc.cleanup.strokes}
                     width={imgW}
                     height={imgH}
                     lineScale={activeDoc.height * previewScale}
@@ -3839,6 +3890,12 @@ export function CanvasArea() {
         </Stage>
       )}
 
+      {activeDoc && (
+        <div key={activeDoc.id} ref={pendingPaintRef} style={{
+          position: 'absolute', pointerEvents: 'none', zIndex: 9,
+          left: viewport.x, top: viewport.y, width: imgW * viewport.scale, height: imgH * viewport.scale,
+        }} />
+      )}
       {activeDoc && (
         <canvas
           ref={brushPreviewCanvasRef}

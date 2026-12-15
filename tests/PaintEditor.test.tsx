@@ -1,6 +1,7 @@
 import React, { forwardRef, useImperativeHandle, useRef } from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as raster from '@/utils/cleanupRaster';
 import { BrushCursor } from '@/components/editor/BrushCursor';
 import { PaintEditor } from '@/components/editor/panels/PaintEditor';
 
@@ -19,6 +20,7 @@ const eraserHarness = vi.hoisted(() => ({
 
 vi.mock('@/utils/eraserRaster', () => ({
   createEraserSession: eraserHarness.create,
+  erasedBitmap: vi.fn(),
 }));
 
 vi.mock('react-konva', () => {
@@ -32,8 +34,9 @@ vi.mock('react-konva', () => {
     onPointerCancel?: (event: unknown) => void;
   }
 
-  const layer = { batchDraw: vi.fn() };
+  const layer = { batchDraw: vi.fn(), drawScene: vi.fn() };
   const primitiveNode = {
+    image: vi.fn(),
     nodes: vi.fn(),
     getLayer: () => layer,
     setAttrs: vi.fn(),
@@ -381,6 +384,35 @@ describe('CanvasArea brush preview', () => {
       mode: 'paint',
       purpose: 'paint',
     });
+  });
+
+  it('keeps rapid drawing strokes visible and bakes them in order', async () => {
+    const doc = makeEditorDocument({ width: 1000, height: 1000 });
+    doc.aiLayers = [{
+      id: 'paint', name: 'paint', src: 'original', visible: true, opacity: 1,
+      operation: 'drawing', locked: false, eraseElements: [], crop: null,
+      x: 0, y: 0, scaleX: 1, scaleY: 1, rotation: 0,
+    }];
+    doc.selectedLayer = { type: 'ai', id: 'paint' };
+    useStore.setState({ documents: [doc] });
+    let finish!: (src: string) => void;
+    const bake = vi.spyOn(raster, 'bakeStrokeIntoLayerSrc')
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce('second');
+    render(<CanvasArea />);
+    const stage = screen.getByTestId('paint-canvas-stage');
+    const pending = screen.getByTestId('brush-preview-overlay').previousElementSibling!;
+    for (const id of [1, 2]) {
+      fireEvent.pointerDown(stage, { pointerId: id, button: 0, clientX: 400 + id, clientY: 300 });
+      fireEvent.pointerUp(window, { pointerId: id });
+    }
+    await act(async () => {});
+    expect(pending.childElementCount).toBe(2);
+    expect(bake).toHaveBeenCalledTimes(1);
+    await act(async () => { finish('first'); });
+    expect(bake.mock.calls[1][0].src).toBe('first');
+    expect(useStore.getState().documents[0].aiLayers[0].src).toBe('second');
+    expect(pending.childElementCount).toBe(0);
   });
 
   // Mutation caught: routing the eraser through the old grey Konva marker
